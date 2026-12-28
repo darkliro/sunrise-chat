@@ -1,0 +1,40 @@
+name = "Sunrise Chat"
+summary = "Channel-based SMP chat with rich formatting, mentions, ignore, anti-spam and moderation hooks."
+description = """
+Channel-based chat for Sunrise SMP servers with rich `Component` formatting and moderation.
+
+## Features
+
+- Per-player active channel switching between `global`, `local` (configurable radius) and permission-gated `staff`
+- Recipient-scoped delivery through the SDK 8.2 `ChatDeliveryHost`, with offline-host fallback
+- Rich `Component` formatting with channel prefixes/suffixes, sender hover/click metadata and `@player` mention highlighting
+- Per-viewer `/ignore` opt-out so ignored senders are filtered from recipient lists
+- Anti-spam with per-player cooldown, duplicate-message guard and admin-configurable slowmode
+- Moderation hooks with `/chat slowmode <seconds:int>`, `/chat mute` and `AuditSink` records
+- Admin-console `PanelDescriptor` exposing channel stats, slowmode state and recent moderation actions
+- Configuration persisted through `ConfigStore` (`chat.toml`)
+
+## Commands
+
+- `/ch <channel:word>` — switch your active chat channel (`global`, `local`, `staff`)
+- `/g <message:string>` — send to the global channel
+- `/l <message:string>` — send to the local channel
+- `/sc <message:string>` — send to the staff channel (requires `sunrise.chat.staff`)
+- `/ignore <player:word>` — toggle ignoring another player's messages
+- `/chat slowmode <seconds:int>` — set slowmode seconds (requires `sunrise.chat.admin`)
+- `/chat mute` — toggle global chat mute (requires `sunrise.chat.admin`)
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.2 (API 0.2)
+"""
+authors = ["darkliro"]
+license = "PolyForm-Shield-1.0.0"
+homepage = "https://github.com/darkliro/sunrise-chat"
+issues = "https://github.com/darkliro/sunrise-chat/issues"
+icon = "icon.png"
+categories = ["chat", "management"]
+
+[[screenshots]]
+path = "page/overview.png"
+caption = "Sunrise Chat overview"

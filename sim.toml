@@ -1,0 +1,16 @@
+plugin_type = "SunriseChatPlugin"
+
+[[cases]]
+name = "slowmode_and_mute_toggles"
+actions = [
+  "console_cmd chat slowmode 5",
+  "assert_msg Slowmode set to 5s",
+  "console_cmd chat slowmode 0",
+  "assert_msg Slowmode disabled",
+  "console_cmd chat mute",
+  "assert_msg Chat is now muted",
+  "console_cmd chat mute",
+  "assert_msg Chat is now unmuted",
+  "console_cmd chat",
+  "assert_msg /chat <subcommand:choice>",
+]
