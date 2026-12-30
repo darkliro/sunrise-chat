@@ -23,6 +23,9 @@ the Sunrise SDK.
 - Moderation: `/chat slowmode <seconds:int>`, `/chat mute`, player mutes via the exported service,
   `AuditSink` records for moderation changes and a `PanelDescriptor` exposing channel stats,
   slowmode state, mute state and recent moderation actions.
+- Configurable per-channel `formats` templates with intrinsic tokens (`%player%`, `%message%`, `%channel%`, `%prefix%`, `%suffix%`) and live PAPI placeholders from `PlaceholderResolver`.
+- Private messages `/msg` (aliases `/tell`, `/whisper`), `/reply`, and permission-gated social spy `/spy`.
+- Persistent runtime state (`state.toml`): player mutes, ignore relations and social-spy viewers survive restarts through atomic temp+fsync+rename writes.
 - Configuration persisted through `ConfigStore` (`chat.toml`).
 - `#![forbid(unsafe_code)]`.
 

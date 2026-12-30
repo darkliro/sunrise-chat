@@ -211,6 +211,62 @@ pub fn format_chat_message(
     line.append(suffix)
 }
 
+/// Renders a configured chat template with intrinsic tokens and highlighted mentions.
+///
+/// External placeholders are resolved by the caller before invoking this function.
+#[must_use]
+pub fn format_with_template(
+    template: &str,
+    channel: Channel,
+    sender_name: &str,
+    message: &str,
+    online_names: &[String],
+) -> Component {
+    let mut line = Component::text("");
+    let parts: Vec<&str> = template.split("%message%").collect();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            for mention in highlight_mentions(message, online_names) {
+                line = line.append(mention);
+            }
+        }
+        let replaced = part
+            .replace("%player%", sender_name)
+            .replace("%sender%", sender_name)
+            .replace("%channel%", channel.as_str())
+            .replace("%prefix%", channel.prefix())
+            .replace("%suffix%", channel.suffix())
+            .replace("%channel_prefix%", channel.prefix())
+            .replace("%channel_suffix%", channel.suffix());
+        if !replaced.is_empty() {
+            line = line.append(Component::from_legacy(&replaced));
+        }
+    }
+    if parts.len() == 1 && !message.is_empty() {
+        for mention in highlight_mentions(message, online_names) {
+            line = line.append(mention);
+        }
+    }
+    line
+}
+
+/// Renders a direct-message template (`%sender%`, `%target%`, `%message%`).
+#[must_use]
+pub fn format_direct_message(
+    template: &str,
+    sender_name: &str,
+    target_name: &str,
+    message: &str,
+) -> Component {
+    let rendered = template
+        .replace("%sender%", sender_name)
+        .replace("%player%", sender_name)
+        .replace("%target%", target_name)
+        .replace("%receiver%", target_name)
+        .replace("%message%", message);
+    Component::from_legacy(&rendered)
+}
+
 /// Builds a recipient-scoped delivery for the `ChatDeliveryHost` contract.
 #[must_use]
 pub fn build_delivery(

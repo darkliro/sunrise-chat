@@ -17,14 +17,19 @@ pub struct SunriseChatPlugin {
 }
 
 pub use config::{
-    CONFIG_PATH, ChatConfig, MAX_MESSAGE_LENGTH, MAX_SLOWMODE_SECONDS, load_config, save_config,
+    CONFIG_PATH, ChatConfig, MAX_MESSAGE_LENGTH, MAX_SLOWMODE_SECONDS, RuntimeState, STATE_PATH,
+    load_config, load_state, load_state_file, save_config, save_state, save_state_file,
 };
-pub use engine::{Channel, RejectReason, build_delivery, format_chat_message, highlight_mentions};
+pub use engine::{
+    Channel, RejectReason, build_delivery, format_chat_message, format_direct_message,
+    format_with_template, highlight_mentions,
+};
 pub use sdk_plugin::{
     ADMIN_PERMISSION, CHAT_PREFIX, COMMAND_ADMIN, COMMAND_CHANNEL, COMMAND_GLOBAL, COMMAND_IGNORE,
-    COMMAND_LOCAL, COMMAND_STAFF, ChatOutcome, ChatService, ChatStatus, PLUGIN_NAME,
-    STAFF_PERMISSION, deliver_chat, deliver_to_host, plugin_meta, process_chat_message,
-    record_audit, register_commands, system_clock_millis,
+    COMMAND_LOCAL, COMMAND_MESSAGE, COMMAND_REPLY, COMMAND_SPY, COMMAND_STAFF, ChatOutcome,
+    ChatService, ChatStatus, PLUGIN_NAME, SPY_PERMISSION, STAFF_PERMISSION, deliver_chat,
+    deliver_to_host, plugin_meta, process_chat_message, record_audit, register_commands,
+    system_clock_millis,
 };
 
 impl SunriseChatPlugin {

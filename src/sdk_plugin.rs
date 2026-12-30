@@ -1,12 +1,13 @@
 //! Sunrise SDK binding: channels, delivery, moderation, commands and admin panel.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::brigadier::ArgumentType;
-use sunrise_plugin_sdk::chat::{ChatDelivery, ChatDeliveryHost};
+use sunrise_plugin_sdk::chat::{ChatChannel, ChatDelivery, ChatDeliveryHost};
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};
@@ -18,10 +19,16 @@ use sunrise_plugin_sdk::ops::{AuditRecord, AuditSink};
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{PluginContext, ServerContext};
 use sunrise_plugin_sdk::spatial::Location;
+use sunrise_plugin_sdk::world_services::PlaceholderResolver;
 
 use crate::SunriseChatPlugin;
-use crate::config::{ChatConfig, MAX_SLOWMODE_SECONDS, load_config, save_config};
-use crate::engine::{Channel, RejectReason, build_delivery};
+use crate::config::{
+    ChatConfig, MAX_SLOWMODE_SECONDS, RuntimeState, load_config, load_state, load_state_file,
+    save_config, save_state, save_state_file,
+};
+use crate::engine::{
+    Channel, RejectReason, format_chat_message, format_direct_message, format_with_template,
+};
 
 pub const PLUGIN_NAME: &str = "sunrise-chat";
 pub const COMMAND_CHANNEL: &str = "ch";
@@ -29,9 +36,13 @@ pub const COMMAND_GLOBAL: &str = "g";
 pub const COMMAND_LOCAL: &str = "l";
 pub const COMMAND_STAFF: &str = "sc";
 pub const COMMAND_IGNORE: &str = "ignore";
+pub const COMMAND_MESSAGE: &str = "msg";
+pub const COMMAND_REPLY: &str = "reply";
+pub const COMMAND_SPY: &str = "spy";
 pub const COMMAND_ADMIN: &str = "chat";
 pub const STAFF_PERMISSION: &str = "sunrise.chat.staff";
 pub const ADMIN_PERMISSION: &str = "sunrise.chat.admin";
+pub const SPY_PERMISSION: &str = "sunrise.chat.spy";
 pub const CHAT_PREFIX: &str = "[Chat]";
 const MAX_RECENT_ACTIONS: usize = 20;
 
@@ -59,6 +70,8 @@ struct ServiceState {
     config: ChatConfig,
     active_channels: HashMap<PlayerId, Channel>,
     ignores: HashMap<PlayerId, BTreeSet<PlayerId>>,
+    last_partners: HashMap<PlayerId, PlayerId>,
+    spies: BTreeSet<PlayerId>,
     last_sent: HashMap<PlayerId, u64>,
     last_messages: HashMap<PlayerId, LastMessage>,
     player_muted: BTreeSet<PlayerId>,
@@ -97,6 +110,7 @@ pub enum ChatOutcome {
 pub struct ChatService {
     inner: Mutex<ServiceState>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    storage_dir: RwLock<Option<PathBuf>>,
 }
 
 impl ChatService {
@@ -112,6 +126,8 @@ impl ChatService {
                 config: config.normalized(),
                 active_channels: HashMap::new(),
                 ignores: HashMap::new(),
+                last_partners: HashMap::new(),
+                spies: BTreeSet::new(),
                 last_sent: HashMap::new(),
                 last_messages: HashMap::new(),
                 player_muted: BTreeSet::new(),
@@ -122,11 +138,105 @@ impl ChatService {
                 revision: 0,
             }),
             clock,
+            storage_dir: RwLock::new(None),
         }
     }
 
     fn lock_state(&self) -> MutexGuard<'_, ServiceState> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Binds direct atomic state-file persistence to an absolute plugin data directory.
+    pub fn bind_storage_dir(&self, dir: &Path) {
+        let bound = dir.is_absolute().then(|| dir.to_path_buf());
+        match self.storage_dir.write() {
+            Ok(mut guard) => *guard = bound,
+            Err(poisoned) => *poisoned.into_inner() = bound,
+        }
+    }
+
+    fn storage_dir(&self) -> Option<PathBuf> {
+        match self.storage_dir.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn snapshot_state(state: &ServiceState) -> RuntimeState {
+        let mut ignores = BTreeMap::new();
+        for (viewer, targets) in &state.ignores {
+            if targets.is_empty() {
+                continue;
+            }
+            let mut targets: Vec<String> = targets.iter().map(ToString::to_string).collect();
+            targets.sort();
+            ignores.insert(viewer.to_string(), targets);
+        }
+        let mut muted_players: Vec<String> =
+            state.player_muted.iter().map(ToString::to_string).collect();
+        muted_players.sort();
+        let mut spies: Vec<String> = state.spies.iter().map(ToString::to_string).collect();
+        spies.sort();
+        RuntimeState {
+            muted_players,
+            ignores,
+            spies,
+        }
+    }
+
+    fn restore_state_values(state: &mut ServiceState, runtime: &RuntimeState) {
+        state.player_muted = runtime
+            .muted_players
+            .iter()
+            .filter_map(|id| PlayerId::parse_str(id).ok())
+            .collect();
+        state.spies = runtime
+            .spies
+            .iter()
+            .filter_map(|id| PlayerId::parse_str(id).ok())
+            .collect();
+        state.ignores.clear();
+        for (viewer, targets) in &runtime.ignores {
+            let Ok(viewer) = PlayerId::parse_str(viewer) else {
+                continue;
+            };
+            let targets: BTreeSet<PlayerId> = targets
+                .iter()
+                .filter_map(|target| PlayerId::parse_str(target).ok())
+                .collect();
+            if !targets.is_empty() {
+                state.ignores.insert(viewer, targets);
+            }
+        }
+    }
+
+    fn write_state_file(&self, snapshot: &RuntimeState) {
+        if let Some(dir) = self.storage_dir() {
+            let _ = save_state_file(&dir, snapshot);
+        }
+    }
+
+    /// Exports persistent runtime state (player mutes, ignores and spies).
+    #[must_use]
+    pub fn export_state(&self) -> RuntimeState {
+        let state = self.lock_state();
+        Self::snapshot_state(&state)
+    }
+
+    /// Imports persistent runtime state into the live service.
+    pub fn import_state(&self, runtime: &RuntimeState) {
+        let mut state = self.lock_state();
+        Self::restore_state_values(&mut state, runtime);
+        state.revision = state.revision.saturating_add(1);
+    }
+
+    /// Writes the bound state file immediately, if direct storage is configured.
+    pub fn persist_state_file(&self) -> SdkResult<()> {
+        let Some(dir) = self.storage_dir() else {
+            return Ok(());
+        };
+        let snapshot = self.export_state();
+        save_state_file(&dir, &snapshot)
     }
 
     fn now(&self) -> u64 {
@@ -187,14 +297,23 @@ impl ChatService {
         if viewer == target {
             return false;
         }
-        let mut state = self.lock_state();
-        let set = state.ignores.entry(viewer).or_default();
-        if set.remove(&target) {
-            false
-        } else {
-            set.insert(target);
-            true
-        }
+        let (result, snapshot) = {
+            let mut state = self.lock_state();
+            let set = state.ignores.entry(viewer).or_default();
+            let now_ignoring = if set.remove(&target) {
+                false
+            } else {
+                set.insert(target);
+                true
+            };
+            if set.is_empty() {
+                state.ignores.remove(&viewer);
+            }
+            state.revision = state.revision.saturating_add(1);
+            (now_ignoring, Self::snapshot_state(&state))
+        };
+        self.write_state_file(&snapshot);
+        result
     }
 
     #[must_use]
@@ -203,6 +322,45 @@ impl ChatService {
             .ignores
             .get(&viewer)
             .is_some_and(|set| set.contains(&sender))
+    }
+
+    /// Records the last private-message partner for `/reply`.
+    pub fn set_reply_target(&self, player: PlayerId, target: PlayerId) {
+        self.lock_state().last_partners.insert(player, target);
+    }
+
+    /// Returns the last private-message partner for `player`.
+    #[must_use]
+    pub fn reply_target(&self, player: PlayerId) -> Option<PlayerId> {
+        self.lock_state().last_partners.get(&player).copied()
+    }
+
+    /// Toggles social spy for `player`, returning whether it is now enabled.
+    pub fn toggle_spy(&self, player: PlayerId) -> bool {
+        let (enabled, snapshot) = {
+            let mut state = self.lock_state();
+            let enabled = if state.spies.remove(&player) {
+                false
+            } else {
+                state.spies.insert(player);
+                true
+            };
+            state.revision = state.revision.saturating_add(1);
+            (enabled, Self::snapshot_state(&state))
+        };
+        self.write_state_file(&snapshot);
+        enabled
+    }
+
+    #[must_use]
+    pub fn is_spy(&self, player: PlayerId) -> bool {
+        self.lock_state().spies.contains(&player)
+    }
+
+    #[must_use]
+    pub fn is_player_muted(&self, player: PlayerId) -> bool {
+        let state = self.lock_state();
+        state.player_muted.contains(&player)
     }
 
     /// Applies length, mute, duplicate, slowmode and cooldown checks, then records acceptance.
@@ -279,23 +437,35 @@ impl ChatService {
     /// Mutes or unmutes one player and returns the moderation audit record.
     pub fn set_player_muted(&self, target: PlayerId, muted: bool, actor: &str) -> AuditRecord {
         let now = self.now();
-        let mut state = self.lock_state();
-        if muted {
-            state.player_muted.insert(target);
-        } else {
-            state.player_muted.remove(&target);
-        }
-        state.revision = state.revision.saturating_add(1);
+        let snapshot = {
+            let mut state = self.lock_state();
+            if muted {
+                state.player_muted.insert(target);
+            } else {
+                state.player_muted.remove(&target);
+            }
+            state.revision = state.revision.saturating_add(1);
+            let detail = format!("muted={muted}");
+            Self::push_action(
+                &mut state,
+                format!("player {} {} by {actor}", target, detail),
+            );
+            Self::snapshot_state(&state)
+        };
+        self.write_state_file(&snapshot);
         let detail = format!("muted={muted}");
-        Self::push_action(
-            &mut state,
-            format!("player {} {} by {actor}", target, detail),
-        );
         AuditRecord::new(PLUGIN_NAME, actor, "player_mute")
             .with_timestamp_millis(now)
             .with_target(target.to_string())
             .with_detail(detail)
             .with_success(true)
+    }
+
+    /// Toggles one player's mute and returns the new state plus its audit record.
+    pub fn toggle_player_muted(&self, target: PlayerId, actor: &str) -> (bool, AuditRecord) {
+        let muted = !self.is_player_muted(target);
+        let record = self.set_player_muted(target, muted, actor);
+        (muted, record)
     }
 
     /// Builds the admin-console panel descriptor for chat stats and moderation state.
@@ -321,6 +491,8 @@ impl ChatService {
             PanelWidget::metric("slowmode_seconds", state.config.slowmode_seconds as f64),
             PanelWidget::metric("muted", if state.config.muted { 1.0 } else { 0.0 }),
             PanelWidget::metric("ignored_viewers", state.ignores.len() as f64),
+            PanelWidget::metric("player_mutes", state.player_muted.len() as f64),
+            PanelWidget::metric("spy_viewers", state.spies.len() as f64),
             PanelWidget::new(Component::text(format!(
                 "muted={} slowmode={}s local_radius={:.0}m messages={} rejected={}",
                 state.config.muted,
@@ -523,14 +695,24 @@ pub fn process_chat_message(
     let online = server.online_players();
     let online_names: Vec<String> = online.iter().map(|player| player.name.clone()).collect();
     let recipients = channel_recipients(service, server, sender, channel, &online);
-    let delivery = build_delivery(
-        channel,
-        sender,
-        sender_name,
-        &message,
-        recipients.clone(),
-        &online_names,
-    );
+    let resolved_message = resolve_external_placeholders(server, sender, &message);
+    let config = service.config();
+    let rendered = match config.format_for(channel.as_str()) {
+        Some(template) => {
+            let template = resolve_external_placeholders(server, sender, template);
+            format_with_template(
+                &template,
+                channel,
+                sender_name,
+                &resolved_message,
+                &online_names,
+            )
+        }
+        None => format_chat_message(channel, sender_name, &resolved_message, &online_names),
+    };
+    let delivery = ChatDelivery::new(recipients.clone(), rendered)
+        .with_channel(ChatChannel::Chat)
+        .with_sender(sender);
     let delivered = deliver_chat(server, &delivery);
     ChatOutcome::Delivered {
         channel,
@@ -538,6 +720,22 @@ pub fn process_chat_message(
         delivered,
         message,
     }
+}
+
+fn resolve_external_placeholders(
+    server: &dyn ServerContext,
+    viewer: PlayerId,
+    text: &str,
+) -> String {
+    let Some(resolver) = server.services().get::<Arc<dyn PlaceholderResolver>>() else {
+        return text.to_owned();
+    };
+    resolver.resolve(Some(viewer), text)
+}
+
+fn persist_runtime_state(service: &ChatService, server: &dyn ServerContext) -> SdkResult<()> {
+    let store = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+    save_state(&store, &service.export_state())
 }
 
 fn actor_player(actor: &sunrise_plugin_sdk::actor::CommandActor) -> Option<(PlayerId, String)> {
@@ -612,6 +810,44 @@ pub fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<ChatService>)
         }),
     )?;
 
+    let msg_service = Arc::clone(&service);
+    ctx.register_command(
+        CommandSpec::new(COMMAND_MESSAGE)
+            .alias("tell")
+            .alias("whisper")
+            .alias("w")
+            .description("Send a private message")
+            .usage("/msg <player:word> <message:string>")
+            .arg(ArgSpec::required("player").with_type(ArgumentType::Word))
+            .arg(ArgSpec::required("message").with_type(ArgumentType::GreedyString)),
+        Box::new(move |command_ctx, server, sink| {
+            handle_message_command(&msg_service, command_ctx, server, sink)
+        }),
+    )?;
+
+    let reply_service = Arc::clone(&service);
+    ctx.register_command(
+        CommandSpec::new(COMMAND_REPLY)
+            .alias("r")
+            .description("Reply to your last private-message partner")
+            .usage("/reply <message:string>")
+            .arg(ArgSpec::required("message").with_type(ArgumentType::GreedyString)),
+        Box::new(move |command_ctx, server, sink| {
+            handle_reply_command(&reply_service, command_ctx, server, sink)
+        }),
+    )?;
+
+    let spy_service = Arc::clone(&service);
+    ctx.register_command(
+        CommandSpec::new(COMMAND_SPY)
+            .alias("socialspy")
+            .description("Toggle viewing private messages")
+            .usage("/spy"),
+        Box::new(move |command_ctx, server, sink| {
+            handle_spy_command(&spy_service, command_ctx, server, sink)
+        }),
+    )?;
+
     let admin_service = Arc::clone(&service);
     ctx.register_command(
         CommandSpec::new(COMMAND_ADMIN)
@@ -631,8 +867,9 @@ pub fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<ChatService>)
             )
             .subcommand(
                 CommandSpec::new("mute")
-                    .description("Toggle global chat mute")
-                    .usage("/chat mute"),
+                    .description("Toggle global chat mute or mute one player")
+                    .usage("/chat mute [player]")
+                    .arg(ArgSpec::optional("player").with_type(ArgumentType::Word)),
             ),
         Box::new(move |command_ctx, server, sink| {
             handle_admin_command(&admin_service, command_ctx, server, sink)
@@ -729,6 +966,11 @@ fn handle_ignore_command(
         return CommandResult::Error(message);
     }
     let now_ignoring = service.toggle_ignore(viewer, target_id);
+    if let Err(err) = persist_runtime_state(service, server) {
+        let message = format!("{CHAT_PREFIX} Failed to persist ignore state: {err}");
+        sink.send_message(&message);
+        return CommandResult::Error(message);
+    }
     let display = server
         .online_players()
         .into_iter()
@@ -744,6 +986,196 @@ fn handle_ignore_command(
         format!("{CHAT_PREFIX} Ignoring {display}.")
     } else {
         format!("{CHAT_PREFIX} No longer ignoring {display}.")
+    };
+    sink.send_message(&message);
+    CommandResult::Ok(Some(message))
+}
+
+fn send_private_message(
+    service: &ChatService,
+    server: &mut dyn ServerContext,
+    sender: PlayerId,
+    sender_name: &str,
+    target_id: PlayerId,
+    target_name: &str,
+    raw: &str,
+) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Message cannot be empty.".to_owned());
+    }
+    let config = service.config();
+    if trimmed.chars().count() > config.max_message_length {
+        return Err(format!(
+            "Message exceeds the maximum length of {} characters.",
+            config.max_message_length
+        ));
+    }
+    if config.muted || service.is_player_muted(sender) {
+        return Err("Chat is currently muted.".to_owned());
+    }
+    if service.is_ignored(target_id, sender) {
+        return Err(format!("{target_name} is ignoring you."));
+    }
+    let resolved_message = resolve_external_placeholders(server, sender, trimmed);
+    let template = config
+        .format_for("msg")
+        .unwrap_or("[MSG] %sender% -> %target%: %message%")
+        .to_owned();
+    let template = resolve_external_placeholders(server, sender, &template);
+    let rendered = format_direct_message(&template, sender_name, target_name, &resolved_message);
+    let recipients = if target_id == sender {
+        vec![target_id]
+    } else {
+        vec![target_id, sender]
+    };
+    let delivery = ChatDelivery::new(recipients, rendered)
+        .with_channel(ChatChannel::Private)
+        .with_sender(sender);
+    deliver_chat(server, &delivery);
+
+    let spy_template = config
+        .format_for("spy")
+        .unwrap_or("[SPY] %sender% -> %target%: %message%")
+        .to_owned();
+    let spy_template = resolve_external_placeholders(server, sender, &spy_template);
+    let spy_rendered =
+        format_direct_message(&spy_template, sender_name, target_name, &resolved_message);
+    let spies: Vec<PlayerId> = server
+        .online_player_ids()
+        .into_iter()
+        .filter(|id| *id != sender && *id != target_id && service.is_spy(*id))
+        .collect();
+    for spy in spies {
+        server.with_player(spy, &mut |player| player.send_component(&spy_rendered));
+    }
+
+    service.set_reply_target(sender, target_id);
+    service.set_reply_target(target_id, sender);
+    Ok(())
+}
+
+fn handle_message_command(
+    service: &ChatService,
+    ctx: &CommandContext<'_>,
+    server: &mut dyn ServerContext,
+    sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
+) -> CommandResult {
+    let Some((sender, sender_name)) = actor_player(ctx.actor) else {
+        let message = format!("{CHAT_PREFIX} Player-only command.");
+        sink.send_message(&message);
+        return CommandResult::Error(message);
+    };
+    let Some(raw_target) = ctx.args.first() else {
+        return CommandResult::Usage("/msg <player:word> <message:string>".to_owned());
+    };
+    if ctx.args.len() < 2 {
+        return CommandResult::Usage("/msg <player:word> <message:string>".to_owned());
+    }
+    let Some(target) = server
+        .online_players()
+        .into_iter()
+        .find(|player| player.name.eq_ignore_ascii_case(raw_target))
+    else {
+        let message = format!("{CHAT_PREFIX} Player '{raw_target}' is not online.");
+        sink.send_message(&message);
+        return CommandResult::Error(message);
+    };
+    let raw = ctx.args[1..].join(" ");
+    match send_private_message(
+        service,
+        server,
+        sender,
+        &sender_name,
+        target.id,
+        &target.name,
+        &raw,
+    ) {
+        Ok(()) => CommandResult::Ok(None),
+        Err(error) => {
+            let message = format!("{CHAT_PREFIX} {error}");
+            sink.send_message(&message);
+            CommandResult::Error(message)
+        }
+    }
+}
+
+fn handle_reply_command(
+    service: &ChatService,
+    ctx: &CommandContext<'_>,
+    server: &mut dyn ServerContext,
+    sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
+) -> CommandResult {
+    let Some((sender, sender_name)) = actor_player(ctx.actor) else {
+        let message = format!("{CHAT_PREFIX} Player-only command.");
+        sink.send_message(&message);
+        return CommandResult::Error(message);
+    };
+    let Some(target_id) = service.reply_target(sender) else {
+        let message = format!("{CHAT_PREFIX} You have no one to reply to.");
+        sink.send_message(&message);
+        return CommandResult::Error(message);
+    };
+    let Some(target) = server
+        .online_players()
+        .into_iter()
+        .find(|player| player.id == target_id)
+    else {
+        let message = format!("{CHAT_PREFIX} That player is no longer online.");
+        sink.send_message(&message);
+        return CommandResult::Error(message);
+    };
+    let raw = ctx.args.join(" ");
+    match send_private_message(
+        service,
+        server,
+        sender,
+        &sender_name,
+        target.id,
+        &target.name,
+        &raw,
+    ) {
+        Ok(()) => CommandResult::Ok(None),
+        Err(error) => {
+            let message = format!("{CHAT_PREFIX} {error}");
+            sink.send_message(&message);
+            CommandResult::Error(message)
+        }
+    }
+}
+
+fn handle_spy_command(
+    service: &ChatService,
+    ctx: &CommandContext<'_>,
+    server: &mut dyn ServerContext,
+    sink: &mut dyn sunrise_plugin_sdk::actor::MessageSink,
+) -> CommandResult {
+    let Some((player, _)) = actor_player(ctx.actor) else {
+        let message = format!("{CHAT_PREFIX} Player-only command.");
+        sink.send_message(&message);
+        return CommandResult::Error(message);
+    };
+    let allowed = ctx
+        .actor
+        .has_permission(server.permissions(), SPY_PERMISSION)
+        || ctx
+            .actor
+            .has_permission(server.permissions(), ADMIN_PERMISSION);
+    if !allowed {
+        let message = format!("{CHAT_PREFIX} You do not have permission to use social spy.");
+        sink.send_message(&message);
+        return CommandResult::Denied(SPY_PERMISSION.to_owned());
+    }
+    let enabled = service.toggle_spy(player);
+    if let Err(err) = persist_runtime_state(service, server) {
+        let message = format!("{CHAT_PREFIX} Failed to persist spy state: {err}");
+        sink.send_message(&message);
+        return CommandResult::Error(message);
+    }
+    let message = if enabled {
+        format!("{CHAT_PREFIX} Social spy enabled.")
+    } else {
+        format!("{CHAT_PREFIX} Social spy disabled.")
     };
     sink.send_message(&message);
     CommandResult::Ok(Some(message))
@@ -786,6 +1218,43 @@ fn handle_admin_command(
             CommandResult::Ok(Some(message))
         }
         Some("mute") => {
+            if let Some(raw_target) = ctx.args.get(1) {
+                let target_id = server.player_by_name(raw_target).or_else(|| {
+                    server
+                        .offline_player_by_name(raw_target)
+                        .map(|player| player.id())
+                });
+                let Some(target_id) = target_id else {
+                    let message = format!("{CHAT_PREFIX} Player '{raw_target}' was not found.");
+                    sink.send_message(&message);
+                    return CommandResult::Error(message);
+                };
+                let display = server
+                    .online_players()
+                    .into_iter()
+                    .find(|player| player.id == target_id)
+                    .map(|player| player.name)
+                    .or_else(|| {
+                        server
+                            .offline_player(target_id)
+                            .and_then(|player| player.name().map(str::to_owned))
+                    })
+                    .unwrap_or_else(|| raw_target.clone());
+                let (muted, record) = service.toggle_player_muted(target_id, ctx.actor.name());
+                let _ = record_audit(server.audit_sink(), &record);
+                if let Err(err) = persist_runtime_state(service, server) {
+                    let message = format!("{CHAT_PREFIX} Failed to persist mute state: {err}");
+                    sink.send_message(&message);
+                    return CommandResult::Error(message);
+                }
+                let message = if muted {
+                    format!("{CHAT_PREFIX} {display} is now muted.")
+                } else {
+                    format!("{CHAT_PREFIX} {display} is now unmuted.")
+                };
+                sink.send_message(&message);
+                return CommandResult::Ok(Some(message));
+            }
             let (muted, record) = service.toggle_mute(ctx.actor.name());
             let _ = record_audit(server.audit_sink(), &record);
             if let Err(err) = persist_config(service, server) {
@@ -832,6 +1301,30 @@ pub(crate) fn initialize_config(
         }
     } else {
         save_config(&store, &plugin.service().config())?;
+    }
+    let data_dir = ctx.data_dir();
+    plugin.service().bind_storage_dir(&data_dir);
+    let direct_state = if data_dir.is_absolute() {
+        load_state_file(&data_dir).unwrap_or_else(|err| {
+            ctx.logger().warn(
+                PLUGIN_NAME,
+                &format!("failed to load chat state file: {err}"),
+            );
+            None
+        })
+    } else {
+        None
+    };
+    if let Some(state) = direct_state {
+        plugin.service().import_state(&state);
+    } else if store.exists(crate::config::STATE_PATH) {
+        match load_state(&store) {
+            Ok(state) => plugin.service().import_state(&state),
+            Err(err) => ctx.logger().warn(
+                PLUGIN_NAME,
+                &format!("failed to load persisted chat state: {err}"),
+            ),
+        }
     }
     Ok(())
 }
@@ -884,14 +1377,19 @@ pub(crate) fn disable_plugin(
     ctx: &mut PluginContext<'_>,
 ) -> SdkResult<()> {
     let store = ctx.config();
-    let result = plugin.service().persist(&store);
+    let result = plugin
+        .service()
+        .persist(&store)
+        .and_then(|()| save_state(&store, &plugin.service().export_state()));
+    let file_result = plugin.service().persist_state_file();
     ctx.logger().info(PLUGIN_NAME, "disabled");
-    result
+    result.and(file_result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::build_delivery;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use sunrise_plugin_sdk::component::NamedColor;
